@@ -19,9 +19,9 @@ fi
 if [[ -n "${SWIFTPM_CACHE_PATH:-}" ]]; then
     SWIFT_FLAGS+=(--cache-path "$SWIFTPM_CACHE_PATH")
 fi
-swift build -c release "${SWIFT_FLAGS[@]}"
+swift build -c release ${SWIFT_FLAGS[@]+"${SWIFT_FLAGS[@]}"}
 
-BIN_PATH="$(swift build -c release "${SWIFT_FLAGS[@]}" --show-bin-path)/$APP_NAME"
+BIN_PATH="$(swift build -c release ${SWIFT_FLAGS[@]+"${SWIFT_FLAGS[@]}"} --show-bin-path)/$APP_NAME"
 if [[ ! -f "$BIN_PATH" ]]; then
     echo "Error: compiled binary not found at $BIN_PATH" >&2
     exit 1

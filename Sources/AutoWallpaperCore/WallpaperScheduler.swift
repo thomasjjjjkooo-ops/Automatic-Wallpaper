@@ -36,11 +36,16 @@ public final class WallpaperScheduler: ObservableObject {
 
     private var lastAppliedWallpaperPath: String?
     private var lastAppliedSystemObservedPath: String?
+    private var lastAppliedItem: WallpaperItem?
+    private var lastAppliedScaling: WallpaperScaling = .fill
+    private var lastAppliedTarget: ScreenTarget = .all
+    private var lastSpaceSyncDate: Date?
     private var externalOverrideRuleID: UUID?
     private var externalOverrideWasFallback: Bool = false
 
     private var timer: Timer?
     private var wakeObserver: NSObjectProtocol?
+    private var spaceObserver: NSObjectProtocol?
     private var screenObserver: NSObjectProtocol?
     private var activeAppObserver: NSObjectProtocol?
     private var isStarted = false
@@ -48,7 +53,7 @@ public final class WallpaperScheduler: ObservableObject {
     public init(
         store: ConfigStore = ConfigStore(),
         applier: WallpaperApplying? = nil,
-        externalChangeGraceSeconds: TimeInterval = 1.5
+        externalChangeGraceSeconds: TimeInterval = 2.5
     ) {
         self.store = store
         self.applier = applier ?? MacWallpaperApplier()
@@ -151,6 +156,16 @@ public final class WallpaperScheduler: ObservableObject {
             }
         }
 
+        spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleActiveSpaceDidChange()
+            }
+        }
+
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,
@@ -184,6 +199,10 @@ public final class WallpaperScheduler: ObservableObject {
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
+        }
+        if let spaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver)
+            self.spaceObserver = nil
         }
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)
@@ -258,12 +277,32 @@ public final class WallpaperScheduler: ObservableObject {
     public func applyWallpaperManually(_ item: WallpaperItem, scaling: WallpaperScaling = .fill, target: ScreenTarget = .all, label: String? = nil) {
         do {
             try applier.apply(wallpaper: item, scaling: scaling, target: target)
-            recordAppliedWallpaper(path: item.path)
+            recordAppliedWallpaper(item: item, scaling: scaling, target: target)
             clearExternalOverride()
             statusMessage = L10n.f("status.manualSwitched", item.filename)
             recordHistory(ruleName: label ?? L10n.t("history.manualLabel"), wallpaperPath: item.path, reason: L10n.t("reason.manualApply"))
         } catch {
             statusMessage = error.localizedDescription
+        }
+    }
+
+    /// Ensures newly entered Mission Control Spaces stay synchronized with the active wallpaper.
+    public func handleActiveSpaceDidChange() {
+        guard !isExternallyModified else { return }
+        guard let item = lastAppliedItem, item.fileExists else { return }
+
+        let observedPaths = applier.currentDesktopWallpaperPaths(for: lastAppliedTarget)
+        let allMatch = !observedPaths.isEmpty && observedPaths.allSatisfy { observed in
+            Self.pathsMatch(observed, item.path) || Self.pathsMatch(observed, lastAppliedSystemObservedPath)
+        }
+        guard !allMatch else { return }
+
+        do {
+            try applier.applyToActiveSpace(wallpaper: item, scaling: lastAppliedScaling, target: lastAppliedTarget)
+            lastAppliedSystemObservedPath = applier.currentDesktopWallpaperPath()
+            lastSpaceSyncDate = Date()
+        } catch {
+            // Keep existing scheduler state untouched if Space sync fails transiently.
         }
     }
 
@@ -326,6 +365,20 @@ public final class WallpaperScheduler: ObservableObject {
                 intervalDue = Date().timeIntervalSince(lastSwitchDate) >= Double(rule.rotationIntervalMinutes * 60)
             } else {
                 intervalDue = false
+            }
+
+            let displaySettingsChanged = (lastAppliedItem != nil)
+                && (lastAppliedScaling != rule.scaling || lastAppliedTarget != rule.screenTarget)
+            if !forceSwitch && !ruleChanged && !intervalDue && currentInRule && displaySettingsChanged,
+               let currentItem = wallpapers.first(where: { Self.pathsMatch($0.path, currentWallpaperPath) }) {
+                applyResolvedWallpaper(
+                    currentItem,
+                    scaling: rule.scaling,
+                    target: rule.screenTarget,
+                    ruleName: rule.name,
+                    reason: reason
+                )
+                return
             }
 
             let shouldSwitch = forceSwitch || ruleChanged || !currentInRule || intervalDue
@@ -411,10 +464,11 @@ public final class WallpaperScheduler: ObservableObject {
 
     private func detectExternalModificationIfNeeded() {
         guard let lastApplied = lastAppliedWallpaperPath else { return }
-        if externalChangeGraceSeconds > 0,
-           let lastSwitchDate,
-           Date().timeIntervalSince(lastSwitchDate) < externalChangeGraceSeconds {
-            return
+        if externalChangeGraceSeconds > 0 {
+            let mostRecentApply = [lastSwitchDate, lastSpaceSyncDate].compactMap { $0 }.max()
+            if let mostRecentApply, Date().timeIntervalSince(mostRecentApply) < externalChangeGraceSeconds {
+                return
+            }
         }
 
         guard let observed = applier.currentDesktopWallpaperPath(), !observed.isEmpty else {
@@ -451,9 +505,12 @@ public final class WallpaperScheduler: ObservableObject {
         }
     }
 
-    private func recordAppliedWallpaper(path: String) {
-        currentWallpaperPath = path
-        lastAppliedWallpaperPath = path
+    private func recordAppliedWallpaper(item: WallpaperItem, scaling: WallpaperScaling, target: ScreenTarget) {
+        currentWallpaperPath = item.path
+        lastAppliedWallpaperPath = item.path
+        lastAppliedItem = item
+        lastAppliedScaling = scaling
+        lastAppliedTarget = target
         lastAppliedSystemObservedPath = applier.currentDesktopWallpaperPath()
         lastSwitchDate = Date()
     }
@@ -467,21 +524,7 @@ public final class WallpaperScheduler: ObservableObject {
     }
 
     private static func pathsMatch(_ a: String?, _ b: String?) -> Bool {
-        guard let a, let b else { return false }
-        let urlA = URL(fileURLWithPath: a).standardizedFileURL
-        let urlB = URL(fileURLWithPath: b).standardizedFileURL
-        if urlA.path == urlB.path {
-            return true
-        }
-        // Handle macOS `.madesktop` resolving to a downloaded MobileAsset image with the same base name
-        let extA = urlA.pathExtension.lowercased()
-        let extB = urlB.pathExtension.lowercased()
-        if extA == "madesktop" || extB == "madesktop" {
-            let stemA = urlA.deletingPathExtension().lastPathComponent.lowercased()
-            let stemB = urlB.deletingPathExtension().lastPathComponent.lowercased()
-            return !stemA.isEmpty && stemA == stemB
-        }
-        return false
+        WallpaperPathMatcher.pathsMatch(a, b)
     }
 
     // MARK: - Helpers
@@ -495,7 +538,7 @@ public final class WallpaperScheduler: ObservableObject {
     ) {
         do {
             try applier.apply(wallpaper: item, scaling: scaling, target: target)
-            recordAppliedWallpaper(path: item.path)
+            recordAppliedWallpaper(item: item, scaling: scaling, target: target)
             clearExternalOverride()
             statusMessage = L10n.f("status.switched", ruleName, item.filename)
             recordHistory(ruleName: ruleName, wallpaperPath: item.path, reason: reason)

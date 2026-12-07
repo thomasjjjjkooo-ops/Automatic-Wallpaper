@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var windowCloseObserver: NSObjectProtocol?
     private var windowKeyObserver: NSObjectProtocol?
     private var isOpeningManagerWindow = false
+    private var activationSequenceID = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         syncSystemLanguagePreference()
@@ -35,39 +36,145 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         false
     }
 
-    func prepareAndActivateManagerWindow(openAction: @escaping @MainActor () -> Void) {
-        isOpeningManagerWindow = true
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showInDockIfNeeded()
+        focusManagerWindows()
+        return true
+    }
+
+    func prepareAndActivateManagerWindow(openAction: @escaping @MainActor () -> Void) {
+        activationSequenceID += 1
+        let sequenceID = activationSequenceID
+        isOpeningManagerWindow = true
+
+        // 1. Dismiss the MenuBarExtra popover first so it does not compete for key status
+        //    or deactivate the app when closing after the manager window appears.
+        dismissMenuBarExtraPopovers()
+
+        // 2. Promote to `.regular` before opening the window so WindowServer treats it
+        //    as a standard focusable application window.
+        showInDockIfNeeded()
+
+        // 3. Request activation synchronously while still inside the user click event,
+        //    then open the SwiftUI Window scene.
+        requestAppActivation()
         openAction()
 
-        // Activate cleanly after MenuBarExtra finishes dismissing and WindowServer applies `.regular` policy.
-        let activate: @MainActor () -> Void = { [weak self] in
-            guard let self else { return }
-            self.showInDockIfNeeded()
-            NSRunningApplication.current.activate(options: [.activateAllWindows])
-            NSApp.activate(ignoringOtherApps: true)
-            for window in NSApp.windows where Self.isStandardAppWindow(window) {
-                window.makeKeyAndOrderFront(nil)
-                window.orderFrontRegardless()
-            }
+        // 4. Focus the manager window on the next runloop tick.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.activationSequenceID == sequenceID else { return }
+            self.focusManagerWindows()
         }
 
-        DispatchQueue.main.async {
-            activate()
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-            activate()
-            self?.isOpeningManagerWindow = false
+        // 5. Recover if macOS WindowServer got stuck in the classic `.accessory -> .regular`
+        //    half-active state (where the window appears grayed out until another app activates).
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self, self.activationSequenceID == sequenceID else { return }
+            if self.isManagerWindowProperlyFocused() {
+                self.isOpeningManagerWindow = false
+                return
+            }
+            self.recoverStuckActivation(sequenceID: sequenceID)
         }
     }
 
     private func activateManagerWindow() {
+        activationSequenceID += 1
+        let sequenceID = activationSequenceID
+        isOpeningManagerWindow = true
         showInDockIfNeeded()
-        NSRunningApplication.current.activate(options: [.activateAllWindows])
-        NSApp.activate(ignoringOtherApps: true)
-        for window in NSApp.windows where Self.isStandardAppWindow(window) {
-            window.makeKeyAndOrderFront(nil)
+        focusManagerWindows()
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self, self.activationSequenceID == sequenceID else { return }
+            if self.isManagerWindowProperlyFocused() {
+                self.isOpeningManagerWindow = false
+            } else {
+                self.recoverStuckActivation(sequenceID: sequenceID)
+            }
         }
+    }
+
+    private func requestAppActivation() {
+        NSApp.activate()
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func focusManagerWindows() {
+        showInDockIfNeeded()
+        requestAppActivation()
+        for window in standardManagerWindows() {
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+            window.makeKeyAndOrderFront(nil)
+            window.makeMain()
+        }
+    }
+
+    private func isManagerWindowProperlyFocused() -> Bool {
+        guard NSApp.isActive,
+              NSWorkspace.shared.frontmostApplication == NSRunningApplication.current else {
+            return false
+        }
+        return standardManagerWindows().contains { $0.isVisible && $0.isKeyWindow && $0.isMainWindow }
+    }
+
+    /// Breaks out of the macOS WindowServer bug where calling `setActivationPolicy(.regular)`
+    /// while an accessory MenuBarExtra is active leaves the app unable to become key until
+    /// another application briefly activates.
+    private func recoverStuckActivation(sequenceID: Int) {
+        if let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first {
+            dock.activate(options: [])
+        } else {
+            NSApp.deactivate()
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+            guard let self, self.activationSequenceID == sequenceID else { return }
+
+            let bundleURL = Bundle.main.bundleURL
+            if bundleURL.pathExtension.lowercased() == "app" {
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                config.createsNewApplicationInstance = false
+                NSWorkspace.shared.openApplication(at: bundleURL, configuration: config) { [weak self] _, _ in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.activationSequenceID == sequenceID else { return }
+                        self.focusManagerWindows()
+                        self.isOpeningManagerWindow = false
+                    }
+                }
+            }
+
+            self.focusManagerWindows()
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
+                guard let self, self.activationSequenceID == sequenceID else { return }
+                if !self.isManagerWindowProperlyFocused() {
+                    self.focusManagerWindows()
+                }
+                self.isOpeningManagerWindow = false
+            }
+        }
+    }
+
+    private func dismissMenuBarExtraPopovers() {
+        for window in NSApp.windows where window.isVisible {
+            guard !Self.isStandardAppWindow(window), window.sheetParent == nil else { continue }
+            let className = NSStringFromClass(type(of: window))
+            // Never close the menu bar status icon itself.
+            if className.contains("NSStatusBarWindow") {
+                continue
+            }
+            if className.contains("MenuBarExtra") || className.contains("Popover") || window is NSPanel {
+                window.orderOut(nil)
+            }
+        }
+    }
+
+    private func standardManagerWindows() -> [NSWindow] {
+        NSApp.windows.filter(Self.isStandardAppWindow)
     }
 
     private func applyAppIcon() {

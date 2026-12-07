@@ -149,8 +149,9 @@ struct MenuBarView: View {
                         onOpenManager(openWindow)
                     } else {
                         NSApp.setActivationPolicy(.regular)
-                        openWindow(id: "manager")
+                        NSApp.activate()
                         NSApp.activate(ignoringOtherApps: true)
+                        openWindow(id: "manager")
                     }
                 } label: {
                     Label(L10n.t("action.openManager"), systemImage: "slider.horizontal.3")

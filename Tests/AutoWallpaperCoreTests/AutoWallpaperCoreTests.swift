@@ -442,4 +442,226 @@ struct AutoWallpaperCoreTests {
         let decodedLoc = try JSONDecoder().decode(LocationCondition.self, from: Data(legacyLocJSON.utf8))
         #expect(!decodedLoc.isNegated)
     }
+
+    @Test("WallpaperStoreSync propagates newly applied wallpaper across all Spaces and respects display target")
+    func testWallpaperStoreSyncAcrossSpaces() throws {
+        func makeDesktopEntry(urlString: String, provider: String, type: String, date: Date) throws -> [String: Any] {
+            let configObj: [String: Any] = [
+                "type": type,
+                "url": ["relative": urlString]
+            ]
+            let configData = try PropertyListSerialization.data(
+                fromPropertyList: configObj,
+                format: .binary,
+                options: 0
+            )
+            return [
+                "LastSet": date,
+                "LastUse": date,
+                "Content": [
+                    "Choices": [
+                        [
+                            "Provider": provider,
+                            "Files": [] as [[String: Any]],
+                            "Configuration": configData
+                        ]
+                    ],
+                    "EncodedOptionValues": Data([0x01, 0x02, 0x03]),
+                    "Shuffle": "$null"
+                ]
+            ]
+        }
+
+        let oldDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let newDate = Date(timeIntervalSince1970: 1_700_005_000)
+        let newPath = "/System/Library/Desktop Pictures/Motion Blue.madesktop"
+        let newURLString = URL(fileURLWithPath: newPath).absoluteString
+        let oldPath = "/Users/l/Documents/壁纸/old_card.png"
+        let oldURLString = URL(fileURLWithPath: oldPath).absoluteString
+
+        let newDesktop = try makeDesktopEntry(
+            urlString: newURLString,
+            provider: "com.apple.wallpaper.choice.dynamic",
+            type: "systemDesktopPicture",
+            date: newDate
+        )
+        let oldDesktop = try makeDesktopEntry(
+            urlString: oldURLString,
+            provider: "com.apple.wallpaper.choice.image",
+            type: "imageFile",
+            date: oldDate
+        )
+
+        let display1 = "37D8832A-2D66-02CA-B9F7-8F30A301B230"
+        let display2 = "21766F73-117D-446E-B17C-40C1D051DB8E"
+
+        // Space "" (Desktop 1) was just updated by NSWorkspace.setDesktopImageURL;
+        // Space "SPACE-2" (Desktop 2) still has the old wallpaper.
+        let root: [String: Any] = [
+            "SystemDefault": ["Type": "individual", "Desktop": newDesktop],
+            "Displays": [
+                display1: ["Type": "individual", "Desktop": newDesktop],
+                display2: ["Type": "individual", "Desktop": oldDesktop]
+            ],
+            "Spaces": [
+                "": [
+                    "Default": ["Desktop": newDesktop],
+                    "Displays": [
+                        display1: ["Desktop": newDesktop],
+                        display2: ["Desktop": oldDesktop]
+                    ]
+                ],
+                "SPACE-2": [
+                    "Default": ["Desktop": oldDesktop],
+                    "Displays": [
+                        display1: ["Desktop": oldDesktop],
+                        display2: ["Desktop": oldDesktop]
+                    ]
+                ]
+            ]
+        ]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: root, format: .binary, options: 0)
+
+        // 1. Target single display (display1): updates display1 in SPACE-2, leaves display2 untouched.
+        let singleResult = try #require(WallpaperStoreSync.propagateDesktopToAllSpaces(
+            plistData: plistData,
+            targetDisplayUUIDs: [display1],
+            applyAllDisplays: false,
+            expectedWallpaperPath: newPath
+        ))
+        #expect(singleResult.foundMatchingDesktop)
+        #expect(singleResult.didModify)
+        let singleRoot = try #require(
+            PropertyListSerialization.propertyList(from: singleResult.updatedData, options: [], format: nil) as? [String: Any]
+        )
+        let singleSpaces = try #require(singleRoot["Spaces"] as? [String: Any])
+        let singleSpace2 = try #require(singleSpaces["SPACE-2"] as? [String: Any])
+        let singleSpace2Displays = try #require(singleSpace2["Displays"] as? [String: Any])
+        let singleDisp1Desktop = try #require((singleSpace2Displays[display1] as? [String: Any])?["Desktop"] as? [String: Any])
+        let singleDisp2Desktop = try #require((singleSpace2Displays[display2] as? [String: Any])?["Desktop"] as? [String: Any])
+        #expect(WallpaperStoreSync.extractWallpaperPath(from: singleDisp1Desktop) == newPath)
+        #expect(WallpaperStoreSync.extractWallpaperPath(from: singleDisp2Desktop) == oldPath)
+
+        // 2. Target All Displays: updates both displays and Default across all Spaces.
+        let allResult = try #require(WallpaperStoreSync.propagateDesktopToAllSpaces(
+            plistData: plistData,
+            targetDisplayUUIDs: [display1, display2],
+            applyAllDisplays: true,
+            expectedWallpaperPath: newPath
+        ))
+        #expect(allResult.foundMatchingDesktop)
+        #expect(allResult.didModify)
+        let allRoot = try #require(
+            PropertyListSerialization.propertyList(from: allResult.updatedData, options: [], format: nil) as? [String: Any]
+        )
+        let allSpaces = try #require(allRoot["Spaces"] as? [String: Any])
+        let allSpace2 = try #require(allSpaces["SPACE-2"] as? [String: Any])
+        let allSpace2Default = try #require((allSpace2["Default"] as? [String: Any])?["Desktop"] as? [String: Any])
+        let allSpace2Displays = try #require(allSpace2["Displays"] as? [String: Any])
+        let allDisp1Desktop = try #require((allSpace2Displays[display1] as? [String: Any])?["Desktop"] as? [String: Any])
+        let allDisp2Desktop = try #require((allSpace2Displays[display2] as? [String: Any])?["Desktop"] as? [String: Any])
+        #expect(WallpaperStoreSync.extractWallpaperPath(from: allSpace2Default) == newPath)
+        #expect(WallpaperStoreSync.extractWallpaperPath(from: allDisp1Desktop) == newPath)
+        #expect(WallpaperStoreSync.extractWallpaperPath(from: allDisp2Desktop) == newPath)
+
+        // 3. Re-running on already-synced plist is a no-op (avoids redundant WallpaperAgent restart).
+        let idempotentResult = try #require(WallpaperStoreSync.propagateDesktopToAllSpaces(
+            plistData: allResult.updatedData,
+            targetDisplayUUIDs: [display1, display2],
+            applyAllDisplays: true,
+            expectedWallpaperPath: newPath
+        ))
+        #expect(idempotentResult.foundMatchingDesktop)
+        #expect(!idempotentResult.didModify)
+
+        // 4. Unflushed / mismatched expected wallpaper reports foundMatchingDesktop == false.
+        let unflushedResult = try #require(WallpaperStoreSync.propagateDesktopToAllSpaces(
+            plistData: plistData,
+            targetDisplayUUIDs: [display1],
+            applyAllDisplays: true,
+            expectedWallpaperPath: "/Users/l/never_written.jpg"
+        ))
+        #expect(!unflushedResult.foundMatchingDesktop)
+        #expect(!unflushedResult.didModify)
+    }
+
+    @Test("WallpaperScheduler syncs newly entered Space without advancing rotation or triggering external override")
+    @MainActor
+    func testSchedulerSpaceSwitchSync() throws {
+        final class SpaceAwareMockApplier: WallpaperApplying {
+            var activeSpaceIndex = 0
+            var spaceWallpapers: [Int: String] = [0: "/tmp/old_space0.jpg", 1: "/tmp/old_space1.jpg"]
+            var fullApplyCount = 0
+            var activeSpaceSyncCount = 0
+
+            func apply(wallpaper: WallpaperItem, scaling: WallpaperScaling, target: ScreenTarget) throws {
+                spaceWallpapers[activeSpaceIndex] = wallpaper.path
+                fullApplyCount += 1
+            }
+
+            func applyToActiveSpace(wallpaper: WallpaperItem, scaling: WallpaperScaling, target: ScreenTarget) throws {
+                spaceWallpapers[activeSpaceIndex] = wallpaper.path
+                activeSpaceSyncCount += 1
+            }
+
+            func currentDesktopWallpaperPath() -> String? {
+                spaceWallpapers[activeSpaceIndex]
+            }
+
+            func currentDesktopWallpaperPaths(for target: ScreenTarget) -> [String] {
+                spaceWallpapers[activeSpaceIndex].map { [$0] } ?? []
+            }
+
+            func availableScreenNames() -> [String] { ["Built-in Retina Display"] }
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AutoWallpaperSpaceTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let wall1 = tempDir.appendingPathComponent("w1.jpg")
+        let wall2 = tempDir.appendingPathComponent("w2.jpg")
+        try Data([0xFF, 0xD8]).write(to: wall1)
+        try Data([0xFF, 0xD8]).write(to: wall2)
+
+        let store = ConfigStore(directoryURL: tempDir)
+        let config = AppConfig(
+            isAutomationEnabled: true,
+            rules: [
+                WallpaperRule(
+                    name: "地点1",
+                    conditions: RuleConditions(),
+                    wallpapers: [WallpaperItem(path: wall1.path), WallpaperItem(path: wall2.path)],
+                    rotationIntervalMinutes: 60,
+                    screenTarget: .all
+                )
+            ]
+        )
+        try store.saveConfig(config)
+
+        let mock = SpaceAwareMockApplier()
+        let scheduler = WallpaperScheduler(store: store, applier: mock, externalChangeGraceSeconds: 0)
+
+        // Apply on Space 0
+        scheduler.evaluateAndApply(reason: "启动")
+        #expect(mock.spaceWallpapers[0] == wall1.path)
+        #expect(mock.spaceWallpapers[1] == "/tmp/old_space1.jpg")
+        #expect(scheduler.history.count == 1)
+
+        // User switches to Space 1 (still holding old wallpaper)
+        mock.activeSpaceIndex = 1
+        scheduler.handleActiveSpaceDidChange()
+
+        // Space 1 is synced to wall1 without advancing to wall2, without adding history, and without external override
+        #expect(mock.spaceWallpapers[1] == wall1.path)
+        #expect(mock.activeSpaceSyncCount == 1)
+        #expect(scheduler.history.count == 1)
+        #expect(!scheduler.isExternallyModified)
+
+        // Switching back to Space 0 (already wall1) is a no-op
+        mock.activeSpaceIndex = 0
+        scheduler.handleActiveSpaceDidChange()
+        #expect(mock.activeSpaceSyncCount == 1)
+    }
 }
